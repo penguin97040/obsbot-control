@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use super::InstanceGuard;
@@ -12,16 +12,19 @@ use crate::settings::Settings;
 /// logout), otherwise the settings folder. A per-user name in /tmp, which others could
 /// take first, is only the last resort.
 fn lock_path() -> PathBuf {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        if dir.is_absolute() && dir.is_dir() {
+        // Only a private folder of our own, as the specification requires: some set-ups
+        // point the variable at a shared one, where another user could take the lock.
+        let private = std::fs::metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0);
+        if dir.is_absolute() && private {
             return dir.join("obsbot-control.lock");
         }
     }
     if let Some(dir) = Settings::directory() {
         return dir.join("obsbot-control.lock");
     }
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
     PathBuf::from(format!("/tmp/obsbot-control-{uid}.lock"))
 }
 
