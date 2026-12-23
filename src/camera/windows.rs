@@ -307,7 +307,7 @@ impl CameraBackend for WindowsCamera {
             let pid = parse_usb_id(path, "pid_");
             out.push(DeviceInfo {
                 path: path.to_string(),
-                name: name.to_string(),
+                name: crate::logx::single_line(name, 64),
                 vid,
                 pid,
                 model: Model::from_pid(pid),

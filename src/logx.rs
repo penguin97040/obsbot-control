@@ -68,6 +68,26 @@ pub fn muted<R>(mute: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Text that came from outside the app (a USB device's name, another program's name)
+/// made safe to show and log: one line, at most `max_chars` long. Line breaks and other
+/// control characters would let it forge log entries, and text-direction characters
+/// could disguise what it says, so both become spaces.
+pub fn single_line(text: &str, max_chars: usize) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            let hidden = c.is_control()
+                || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if hidden {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
 fn lock() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -155,5 +175,14 @@ mod tests {
         assert!(!MUTED.with(|m| m.get()));
         assert!(muted(true, || MUTED.with(|m| m.get())));
         assert!(!MUTED.with(|m| m.get()));
+    }
+
+    #[test]
+    fn outside_text_is_kept_to_one_safe_line() {
+        assert_eq!(single_line("  OBSBOT Tiny 2 Lite \n", 64), "OBSBOT Tiny 2 Lite");
+        assert_eq!(single_line("cam\r\n12:00:00 ERROR fake", 64), "cam  12:00:00 ERROR fake");
+        assert_eq!(single_line("a\u{202E}b\u{2066}c\u{200F}d\te", 64), "a b c d e");
+        assert_eq!(single_line("caméra très longue", 6), "caméra");
+        assert_eq!(single_line("\n\t ", 64), "");
     }
 }

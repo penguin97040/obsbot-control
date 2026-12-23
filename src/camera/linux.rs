@@ -270,7 +270,9 @@ impl CameraBackend for LinuxCamera {
             };
             let model = Model::from_pid(pid);
             let name = read_trimmed(&usb.join("product"))
-                .or_else(|| (!card.is_empty()).then_some(card))
+                .map(|product| crate::logx::single_line(&product, 64))
+                .filter(|product| !product.is_empty())
+                .or_else(|| Some(crate::logx::single_line(&card, 64)).filter(|card| !card.is_empty()))
                 .unwrap_or_else(|| model.name().to_string());
             found.push((number, DeviceInfo { path, name, vid, pid, model }));
         }

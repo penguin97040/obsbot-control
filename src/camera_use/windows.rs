@@ -133,7 +133,8 @@ fn find_user(parent: &Key, packaged: bool, self_path: &str) -> Option<String> {
         );
         drop(sub);
         if in_use && (packaged || is_running(&compact::exe_file_name(&key))) {
-            return Some(compact::app_name(&key, packaged));
+            // The name comes from another program's record, so make it safe to log.
+            return Some(crate::logx::single_line(&compact::app_name(&key, packaged), 64));
         }
     }
     None

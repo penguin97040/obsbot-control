@@ -75,10 +75,12 @@ fn processes_using(rdev: u64) -> Vec<String> {
             is_dev && fs::metadata(fd.path()).is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == rdev)
         });
         if holds_device {
-            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
-                let comm = comm.trim();
-                if !comm.is_empty() && !names.iter().any(|n| n == comm) {
-                    names.push(comm.to_string());
+            // Bytes, not a string: the kernel's 15-byte cut can split a character.
+            if let Ok(comm) = fs::read(entry.path().join("comm")) {
+                // Any process can set its own name, so make it safe to log.
+                let comm = crate::logx::single_line(&String::from_utf8_lossy(&comm), 64);
+                if !comm.is_empty() && !names.contains(&comm) {
+                    names.push(comm);
                 }
             }
         }
