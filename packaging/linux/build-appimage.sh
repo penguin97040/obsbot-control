@@ -25,9 +25,11 @@ ln -s usr/share/applications/obsbot-control.desktop "$appdir/obsbot-control.desk
 ln -s usr/share/icons/hicolor/256x256/apps/obsbot-control.png "$appdir/obsbot-control.png"
 ln -s obsbot-control.png "$appdir/.DirIcon"
 
-# GPUI links these keyboard libraries; most desktops have them, but not all.
-for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0; do
-  path=$(ldconfig -p | awk -v l="$lib" '$1 == l && /x86-64/ { print $NF; exit }')
+# GPUI links these keyboard libraries (libxkbcommon-x11 needs libxcb-xkb); most desktops
+# have them, but not all.
+for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+  # No early exit: ldconfig would get a broken pipe, which stops the script (pipefail).
+  path=$(ldconfig -p | awk -v l="$lib" '$1 == l && /x86-64/ && !found { print $NF; found = 1 }')
   [ -n "$path" ] || { echo "Missing $lib on the build machine" >&2; exit 1; }
   cp -L "$path" "$appdir/usr/lib/$lib"
 done
