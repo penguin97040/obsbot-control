@@ -170,6 +170,8 @@ impl Preview {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        // A frame from before the stop must not reach the interface afterwards.
+        self.lock().frame = None;
     }
 
     /// True while the capture thread is running.
@@ -222,5 +224,20 @@ impl Preview {
 impl Drop for Preview {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_discards_the_last_frame() {
+        let mut preview = Preview::default();
+        let sink = Sink { shared: preview.shared.clone(), stop: preview.stop.clone() };
+        sink.publish(2, 2, vec![0; 16]);
+        assert!(preview.lock().frame.is_some());
+        preview.stop();
+        assert!(preview.take_frame().is_none());
     }
 }

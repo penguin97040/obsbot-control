@@ -30,6 +30,8 @@ use crate::safety;
 
 /// How long one wait for a frame lasts before the stop flag is checked again.
 const WAIT_STEP: Duration = Duration::from_millis(100);
+/// Guards against a driver that lists formats without end.
+const MAX_NATIVE_TYPES: u32 = 1024;
 
 /// A delivered sample, handed from Media Foundation's worker thread to ours.
 struct Sample(IMFSample);
@@ -253,7 +255,7 @@ fn read_geometry(reader: &IMFSourceReader, stream: u32) -> Geometry {
 }
 
 /// Finds the Media Foundation source for this DirectShow device path. Reports its
-/// own error and returns None on failure.
+/// own error and returns None on failure. Also None, with no error, when asked to stop.
 fn find_source(device_path: &str, sink: &Sink) -> Option<IMFMediaSource> {
     let key = instance_key(device_path);
     let mut source: Option<IMFMediaSource> = None;
@@ -291,7 +293,7 @@ fn find_source(device_path: &str, sink: &Sink) -> Option<IMFMediaSource> {
                 if got.is_ok() && !link.is_null() {
                     // SAFETY: GetAllocatedString returned a NUL-terminated string of `len` units.
                     let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(link.0, len as usize) });
-                    if instance_key(&text) == key {
+                    if instance_key(&text) == key && !sink.stop_requested() {
                         // SAFETY: activating the matching device.
                         match unsafe { device.ActivateObject::<IMFMediaSource>() } {
                             Ok(s) => source = Some(s),
@@ -309,7 +311,7 @@ fn find_source(device_path: &str, sink: &Sink) -> Option<IMFMediaSource> {
             unsafe { CoTaskMemFree(Some(devices as *const _)) };
         }
     }
-    if source.is_none() && !reported {
+    if source.is_none() && !reported && !sink.stop_requested() {
         sink.set_error("Preview: the camera was not found by Media Foundation.");
     }
     source
@@ -330,10 +332,13 @@ fn create_reader(source: &IMFMediaSource, mailbox: &Arc<Mailbox>) -> windows::co
 
 /// Lists the native formats, picks the requested one (or the best for a preview),
 /// sets it, then asks the reader to convert to RGB32. Returns the label of the format
-/// now streaming, or None after reporting an error.
+/// now streaming, or None after reporting an error or when asked to stop.
 fn choose_format(reader: &IMFSourceReader, stream: u32, format_key: &str, sink: &Sink) -> Option<String> {
     let mut natives: Vec<Native> = Vec::new();
-    for i in 0.. {
+    for i in 0..MAX_NATIVE_TYPES {
+        if sink.stop_requested() {
+            return None;
+        }
         // SAFETY: a getter on a live reader; fails past the last type.
         let Ok(t) = (unsafe { reader.GetNativeMediaType(stream, i) }) else {
             break;
@@ -368,12 +373,18 @@ fn choose_format(reader: &IMFSourceReader, stream: u32, format_key: &str, sink: 
     }
     sink.set_formats(list, best.map(|n| n.key.clone()).unwrap_or_default());
 
+    if sink.stop_requested() {
+        return None;
+    }
     if let Some(n) = chosen {
         // SAFETY: the type came from this reader's own native list.
         if let Err(e) = unsafe { reader.SetCurrentMediaType(stream, None, &n.media_type) } {
             sink.set_error(friendly_error(e.code()));
             return None;
         }
+    }
+    if sink.stop_requested() {
+        return None;
     }
     // SAFETY: building our own media type and handing it to the reader.
     let rgb = unsafe {
@@ -556,15 +567,16 @@ pub fn run(device_path: &str, format_key: &str, sink: &Sink) {
     }
 
     let mailbox = Arc::new(Mailbox::default());
-    let source = if mf.is_ok() { find_source(device_path, sink) } else { None };
+    // The stop flag is checked between set-up steps: the interface thread is waiting.
+    let source = if mf.is_ok() && !sink.stop_requested() { find_source(device_path, sink) } else { None };
     let mut reader = None;
-    if let Some(source) = &source {
+    if let Some(source) = source.as_ref().filter(|_| !sink.stop_requested()) {
         match create_reader(source, &mailbox) {
             Ok(r) => reader = Some(r),
             Err(e) => sink.set_error(friendly_error(e.code())),
         }
     }
-    if let Some(r) = &reader {
+    if let Some(r) = reader.as_ref().filter(|_| !sink.stop_requested()) {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         if let Some(label) = choose_format(r, stream, format_key, sink) {
             crate::log_info!("Preview started ({label}).");

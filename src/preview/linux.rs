@@ -151,8 +151,9 @@ fn frame_rates(fd: &OwnedFd, pixelformat: u32, width: u32, height: u32) -> Vec<(
     rates
 }
 
-/// Every format the camera offers that we can show, in the driver's order.
-fn list_formats(fd: &OwnedFd) -> Vec<PreviewFormat> {
+/// Every format the camera offers that we can show, in the driver's order. Cut short
+/// when asked to stop.
+fn list_formats(fd: &OwnedFd, sink: &Sink) -> Vec<PreviewFormat> {
     let mut list: Vec<PreviewFormat> = Vec::new();
     for index in 0..MAX_ENUM {
         let mut desc: v4l2::FmtDesc = v4l2::zeroed();
@@ -168,6 +169,9 @@ fn list_formats(fd: &OwnedFd) -> Vec<PreviewFormat> {
             continue;
         }
         for (width, height) in frame_sizes(fd, desc.pixelformat) {
+            if sink.stop_requested() {
+                return list;
+            }
             if !safety::geometry(width, height) {
                 continue;
             }
@@ -292,8 +296,9 @@ fn set_frame_rate(fd: &OwnedFd, f: &PreviewFormat) -> Result<Option<(u32, u32)>,
     Ok(rate_from_interval(unsafe { parm.parm.capture.timeperframe }))
 }
 
-/// Requests, maps and queues the buffers, then starts streaming.
-fn start_stream(fd: OwnedFd) -> Result<Stream, i32> {
+/// Requests, maps and queues the buffers, then starts streaming. Ok(None) when asked
+/// to stop part way.
+fn start_stream(fd: OwnedFd, sink: &Sink) -> Result<Option<Stream>, i32> {
     let mut stream = Stream { maps: Vec::new(), fd, streaming: false };
     let mut req: v4l2::RequestBuffers = v4l2::zeroed();
     req.count = BUFFER_COUNT;
@@ -304,6 +309,9 @@ fn start_stream(fd: OwnedFd) -> Result<Stream, i32> {
         return Err(libc::ENOMEM);
     }
     for index in 0..req.count {
+        if sink.stop_requested() {
+            return Ok(None);
+        }
         let mut buf = new_buffer();
         buf.index = index;
         v4l2::ioctl(&stream.fd, v4l2::VIDIOC_QUERYBUF, &mut buf)?;
@@ -312,10 +320,13 @@ fn start_stream(fd: OwnedFd) -> Result<Stream, i32> {
         stream.maps.push(Mapping::new(&stream.fd, offset, buf.length as usize)?);
         v4l2::ioctl(&stream.fd, v4l2::VIDIOC_QBUF, &mut buf)?;
     }
+    if sink.stop_requested() {
+        return Ok(None);
+    }
     let mut kind = v4l2::BUF_TYPE_VIDEO_CAPTURE as i32;
     v4l2::ioctl(&stream.fd, v4l2::VIDIOC_STREAMON, &mut kind)?;
     stream.streaming = true;
-    Ok(stream)
+    Ok(Some(stream))
 }
 
 fn convert_frame(n: &Negotiated, data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
@@ -356,7 +367,14 @@ pub fn run(device_path: &str, format_key: &str, sink: &Sink) {
         }
     };
 
-    let formats = list_formats(&fd);
+    // The stop flag is checked between set-up steps: the interface thread is waiting.
+    if sink.stop_requested() {
+        return;
+    }
+    let formats = list_formats(&fd, sink);
+    if sink.stop_requested() {
+        return;
+    }
     let Some(best) = preview_format::best_default(&formats).cloned() else {
         sink.set_error("The camera offers no video format this app can show.");
         return;
@@ -387,6 +405,9 @@ pub fn run(device_path: &str, format_key: &str, sink: &Sink) {
         sink.set_error("Preview failed: the camera chose a video format this app can't show.");
         return;
     }
+    if sink.stop_requested() {
+        return;
+    }
     let rate = match set_frame_rate(&fd, &chosen) {
         Ok(rate) => rate,
         Err(e) => {
@@ -395,8 +416,12 @@ pub fn run(device_path: &str, format_key: &str, sink: &Sink) {
         }
     };
 
-    let stream = match start_stream(fd) {
-        Ok(s) => s,
+    if sink.stop_requested() {
+        return;
+    }
+    let stream = match start_stream(fd, sink) {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
         Err(e) => {
             sink.set_error(friendly_error(e, &crate::platform::display_path(device_path)));
             return;

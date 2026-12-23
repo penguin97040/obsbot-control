@@ -199,8 +199,14 @@ fn decode_jpeg(src: &[u8], max_width: u32, max_height: u32) -> Option<(Vec<u8>, 
 /// Decodes one Motion-JPEG frame of at most `max_width` × `max_height` pixels.
 /// Returns the pixels and their width and height.
 pub fn mjpeg_to_bgra(src: &[u8], max_width: u32, max_height: u32) -> Option<(Vec<u8>, u32, u32)> {
-    decode_jpeg(src, max_width, max_height)
-        .or_else(|| decode_jpeg(&with_standard_huffman_tables(src)?, max_width, max_height))
+    // The decoder has assertions a damaged frame can reach, so a panic skips that frame
+    // instead of ending the preview. Each decode starts fresh, so nothing carries over.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_jpeg(src, max_width, max_height)
+            .or_else(|| decode_jpeg(&with_standard_huffman_tables(src)?, max_width, max_height))
+    }))
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -426,8 +432,8 @@ mod tests {
                 assert!(result.is_none(), "cut at {n}");
             }
         }
-        // Random damage anywhere in the frame: skipped or decoded, never a panic
-        // (a panic would stop the preview).
+        // Random damage anywhere in the frame: skipped or decoded. mjpeg_to_bgra catches
+        // any panic in the decoder, which would otherwise stop the preview.
         let mut seed: u32 = 12345;
         let mut next = || {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
