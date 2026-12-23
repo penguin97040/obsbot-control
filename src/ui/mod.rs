@@ -164,6 +164,9 @@ pub struct AppView {
     tab: Tab,
     /// The arrow-pad direction being held (dx: +1 right, dy: +1 up).
     held: Option<(i32, i32)>,
+    /// Whether the system showed the mouse button as down when the hold began. A touch
+    /// or pen press may not, and then the button's state says nothing about the hold.
+    held_by_button: bool,
     last_step: Instant,
     drag: Option<SliderId>,
     anchors: Rc<RefCell<HashMap<Anchor, Bounds<Pixels>>>>,
@@ -227,6 +230,7 @@ impl AppView {
             last_use_check: None,
             tab: Tab::Control,
             held: None,
+            held_by_button: false,
             last_step: Instant::now(),
             drag: None,
             anchors: Rc::new(RefCell::new(HashMap::new())),
@@ -369,7 +373,8 @@ impl AppView {
         }
 
         // Windows may never report the release if another button was clicked meanwhile.
-        if self.held.is_some() && (!window.is_window_active() || platform::primary_button_down() == Some(false)) {
+        let button_up = self.held_by_button && platform::primary_button_down() == Some(false);
+        if self.held.is_some() && (!window.is_window_active() || button_up) {
             self.release_hold();
             changed = true;
         }
@@ -662,6 +667,7 @@ impl AppView {
 
     fn start_hold(&mut self, dx: i32, dy: i32) {
         self.held = Some((dx, dy));
+        self.held_by_button = platform::primary_button_down() == Some(true);
         self.last_step = Instant::now() - STEP_INTERVAL;
         self.service_hold();
     }
