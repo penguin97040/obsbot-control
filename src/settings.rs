@@ -3,7 +3,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
+
+use crate::log_warn;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Preset {
@@ -99,21 +103,45 @@ fn parse_bool(text: Option<&String>, fallback: bool) -> bool {
 }
 
 const FILE_NAME: &str = "settings.ini";
+/// Far more than the app ever writes.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Set when the file couldn't be read, so that saving can't replace it with defaults.
+static SAVING_OFF: AtomicBool = AtomicBool::new(false);
+/// Set while saves are failing, so only the first failure in a row is logged.
+static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 impl Settings {
-    /// Reads the settings file; defaults when it is missing or damaged.
+    /// Reads the settings file; defaults when it is missing or damaged. If it is there
+    /// but can't be read, it is left alone: nothing is saved for the rest of the session.
     pub fn load() -> Settings {
-        match Settings::directory().and_then(|d| std::fs::read(d.join(FILE_NAME)).ok()) {
+        let Some(dir) = Settings::directory() else { return Settings::default() };
+        match read_with_retries(&dir.join(FILE_NAME)) {
             // Lossy, so a stray bad byte cannot throw away every other setting.
-            Some(bytes) => Settings::parse(&String::from_utf8_lossy(&bytes)),
-            None => Settings::default(),
+            Ok(Some(bytes)) => Settings::parse(&String::from_utf8_lossy(&bytes)),
+            Ok(None) => Settings::default(),
+            Err(e) => {
+                SAVING_OFF.store(true, Ordering::Relaxed);
+                log_warn!("Could not read the settings file: {e}. Using defaults and not saving changes this time.");
+                Settings::default()
+            }
         }
     }
 
     /// Writes the file safely (a temporary file, then a rename).
     pub fn save(&self) {
+        if SAVING_OFF.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(dir) = Settings::directory() {
-            write_atomic(&dir, &self.to_text());
+            match write_atomic(&dir, self.to_text()) {
+                Ok(()) => SAVE_FAILED.store(false, Ordering::Relaxed),
+                Err(e) => {
+                    if !SAVE_FAILED.swap(true, Ordering::Relaxed) {
+                        log_warn!("Could not save the settings: {e}");
+                    }
+                }
+            }
         }
     }
 
@@ -210,18 +238,58 @@ impl Settings {
     }
 }
 
+/// The file's bytes, or None when there is no file. Anything else that stops it being
+/// read is an error, as is something that isn't a plain file of a sensible size (a named
+/// pipe would hang start-up).
+fn read_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Error, ErrorKind, Read};
+    let read = || {
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(Error::other("not a regular file"));
+        }
+        let mut bytes = Vec::new();
+        if meta.len() <= MAX_FILE_BYTES {
+            std::fs::File::open(path)?.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        }
+        if meta.len().max(bytes.len() as u64) > MAX_FILE_BYTES {
+            return Err(Error::other("the file is too large"));
+        }
+        Ok(bytes)
+    };
+    match read() {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A virus scanner or backup tool can hold the file for a moment, so try a few times.
+fn read_with_retries(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    for _ in 0..2 {
+        if let Ok(read) = read_file(path) {
+            return Ok(read);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    read_file(path)
+}
+
 /// Only replaces the old file if the new one was written completely (e.g. not on a full disk).
-fn write_atomic(dir: &Path, text: &str) {
+fn write_atomic(dir: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let path = dir.join(FILE_NAME);
     let tmp = dir.join(format!("{FILE_NAME}.tmp"));
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(text.as_bytes())?;
-        f.sync_all()
-    });
-    if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(contents.as_ref())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    written
 }
 
 fn find_directory() -> Option<PathBuf> {
@@ -288,8 +356,8 @@ fn migrate_old_settings(dir: &Path) {
     }
     if let Some(parent) = dir.parent() {
         let old = parent.join("osbot-oss-windows").join(FILE_NAME);
-        if old.is_file() {
-            let _ = std::fs::copy(old, new_file);
+        if let Ok(Some(bytes)) = read_file(&old) {
+            let _ = write_atomic(dir, bytes);
         }
     }
 }
@@ -421,16 +489,30 @@ mod tests {
     fn write_atomic_replaces_and_cleans_up() {
         let dir = std::env::temp_dir().join(format!("obsbot-control-test-{}", std::process::id()));
         create_private(&dir).unwrap();
-        write_atomic(&dir, "first\n");
-        write_atomic(&dir, "second\n");
+        write_atomic(&dir, "first\n").unwrap();
+        write_atomic(&dir, "second\n").unwrap();
         assert_eq!(std::fs::read_to_string(dir.join(FILE_NAME)).unwrap(), "second\n");
         assert!(!dir.join("settings.ini.tmp").exists());
         // A failed write (the target is a directory) must leave no temp file behind.
         std::fs::remove_file(dir.join(FILE_NAME)).unwrap();
         std::fs::create_dir(dir.join(FILE_NAME)).unwrap();
-        write_atomic(&dir, "third\n");
+        assert!(write_atomic(&dir, "third\n").is_err());
         assert!(!dir.join("settings.ini.tmp").exists());
         assert!(dir.join(FILE_NAME).is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_missing_file_reads_as_none() {
+        let dir = std::env::temp_dir().join(format!("obsbot-control-read-{}", std::process::id()));
+        create_private(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        assert_eq!(read_file(&path).unwrap(), None);
+        std::fs::write(&path, "preview=0\n").unwrap();
+        assert_eq!(read_file(&path).unwrap().as_deref(), Some(&b"preview=0\n"[..]));
+        std::fs::write(&path, vec![b'#'; MAX_FILE_BYTES as usize + 1]).unwrap();
+        assert!(read_file(&path).is_err());
+        assert!(read_file(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -45,22 +45,23 @@ fn main() {
         platform::attach_parent_console();
     };
     let mut demo = std::env::var_os("OBSBOT_CONTROL_DEMO").is_some_and(|v| v == "1");
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "--demo" => demo = true,
-            "--version" => {
+    // args_os: args() panics on an argument that isn't valid Unicode.
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--demo") => demo = true,
+            Some("--version") => {
                 console();
                 println!("obsbot-control {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            "--help" | "-h" => {
+            Some("--help" | "-h") => {
                 console();
                 println!("{HELP}");
                 return;
             }
-            other => {
+            _ => {
                 console();
-                eprintln!("Unknown option: {other}\n\n{HELP}");
+                eprintln!("Unknown option: {}\n\n{HELP}", arg.to_string_lossy());
                 std::process::exit(2);
             }
         }
@@ -72,11 +73,12 @@ fn main() {
         return;
     };
 
-    let settings = Settings::load();
     // The demo camera leaves the real log (and settings) alone.
     if let Some(dir) = Settings::directory().filter(|_| !demo) {
         logx::open_file(&dir.join("obsbot-control.log"));
     }
+    // After the log is open, so that a failure to read the settings reaches the file.
+    let settings = Settings::load();
     log_info!(
         "obsbot-control {} started on {}{}.",
         env!("CARGO_PKG_VERSION"),
