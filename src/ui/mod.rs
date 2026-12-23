@@ -24,7 +24,7 @@ use gpui::{
 };
 
 use crate::camera::worker::{CameraState, CameraWorker, VariantSetting};
-use crate::camera::UvcCtl;
+use crate::camera::{DeviceInfo, UvcCtl};
 use crate::camera_use::{self, CameraUse};
 use crate::compact::{self, Policy, Switch, Transition};
 use crate::logx;
@@ -32,7 +32,7 @@ use crate::preview::Preview;
 use crate::preview_format::{self, PreviewFormat};
 use crate::protocol::Model;
 use crate::settings::Settings;
-use crate::{log_info, safety, still_image};
+use crate::{log_info, platform, safety, still_image};
 
 use theme::*;
 use widgets::*;
@@ -130,6 +130,8 @@ pub struct AppView {
     still: Option<(Arc<RenderImage>, (u32, u32))>,
     /// Stops a failed preview restarting every tick.
     preview_attempt_path: String,
+    /// Whether the preview was running, and its error, last tick.
+    preview_status: (bool, String),
     /// The chosen preview format; empty means the default. Not saved, so the app
     /// always opens at the default format.
     preview_format_key: String,
@@ -150,6 +152,11 @@ pub struct AppView {
     rest_shown: f32,
     /// The window width to go back to in full view.
     full_width: f32,
+    /// The view the window's width suits when it isn't maximised (true for compact), or
+    /// None part-way between. It lags behind `compact` after a switch while maximised.
+    sized_for: Option<bool>,
+    /// The window's width last tick, or None while maximised or full screen.
+    normal_width: Option<f32>,
     policy: Policy,
     camera_use: CameraUse,
     last_use_check: Option<Instant>,
@@ -201,6 +208,7 @@ impl AppView {
             retired_images: Vec::new(),
             still: None,
             preview_attempt_path: String::new(),
+            preview_status: (false, String::new()),
             preview_format_key: String::new(),
             preview_format_device: String::new(),
             formats: FormatCache { generation: u64::MAX, ..Default::default() },
@@ -212,6 +220,8 @@ impl AppView {
             title_state: titlebar::State::default(),
             rest_shown: 1.0,
             full_width,
+            sized_for: Some(false),
+            normal_width: None,
             policy: Policy::default(),
             camera_use: CameraUse::default(),
             last_use_check: None,
@@ -303,7 +313,14 @@ impl AppView {
         let generation = self.worker.generation();
         if generation != self.state_generation {
             self.state_generation = generation;
-            self.state = self.worker.snapshot();
+            let old = std::mem::replace(&mut self.state, self.worker.snapshot());
+            if old.connected != self.state.connected || old.device.path != self.state.device.path {
+                self.menu = None;
+                // Only now, so a camera just picked isn't replaced by the one being left.
+                if self.state.connected {
+                    self.settings.device_path = self.state.device.path.clone();
+                }
+            }
             changed = true;
         }
         if self.tab == Tab::Log {
@@ -318,9 +335,6 @@ impl AppView {
             }
         }
 
-        if self.state.connected && self.state.device.path != self.settings.device_path {
-            self.settings.device_path = self.state.device.path.clone();
-        }
         if self.last_use_check.is_none_or(|t| t.elapsed() >= USE_CHECK_INTERVAL) {
             let was = (self.compact, self.camera_use.clone());
             self.check_camera_use();
@@ -334,10 +348,13 @@ impl AppView {
             self.step_transition(window);
             changed = true;
         }
+        self.settle_width(window);
         changed |= self.manage_preview(window);
         changed |= was_paused != self.paused;
 
-        if let Some(frame) = self.preview.take_frame() {
+        let status = (self.preview.running(), self.preview.error());
+        // A frame that arrives after a stop is dropped: it may be from another camera.
+        if let Some(frame) = self.preview.take_frame().filter(|_| status.0) {
             if let Some(image) = render_image(frame.width, frame.height, frame.bgra) {
                 if let Some(old) = self.preview_image.replace(image) {
                     self.retired_images.push(old);
@@ -346,7 +363,13 @@ impl AppView {
             }
         }
 
-        if !window.is_window_active() && self.held.is_some() {
+        if status != self.preview_status {
+            self.preview_status = status;
+            changed = true;
+        }
+
+        // Windows may never report the release if another button was clicked meanwhile.
+        if self.held.is_some() && (!window.is_window_active() || platform::primary_button_down() == Some(false)) {
             self.release_hold();
             changed = true;
         }
@@ -361,7 +384,8 @@ impl AppView {
 
     fn check_camera_use(&mut self) {
         self.last_use_check = Some(Instant::now());
-        if !self.settings.auto_compact {
+        // The demo camera has nothing to do with who is using the real one.
+        if self.demo || !self.settings.auto_compact {
             return;
         }
         self.camera_use =
@@ -391,6 +415,7 @@ impl AppView {
         if on != self.compact {
             self.compact = on;
             self.resize_pending = true;
+            self.menu = None;
         }
     }
 
@@ -425,7 +450,7 @@ impl AppView {
                 match self.transition.and_then(|(_, t)| t.ends) {
                     Some(ends) => ends.0,
                     None => {
-                        if self.transition.is_none() {
+                        if self.transition.is_none() && self.sized_for == Some(false) {
                             self.full_width = now.max(COMPACT_WIDTH + inset + 1.0);
                         }
                         COMPACT_WIDTH + inset
@@ -440,10 +465,14 @@ impl AppView {
             (now, target)
         });
         let to_shown = if self.compact { 0.0 } else { 1.0 };
+        if widths.is_some() {
+            self.sized_for = None; // until it gets there
+        }
         if !animate {
             self.transition = None;
             self.rest_shown = to_shown;
             if let Some((_, width)) = widths {
+                self.sized_for = Some(self.compact);
                 window.resize(size(px(width), window.viewport_size().height));
             }
             return;
@@ -487,12 +516,43 @@ impl AppView {
         if let (_, Some(width)) = transition.at(t) {
             if !window.is_maximized() && !window.is_fullscreen() {
                 window.resize(size(px(width.round()), window.viewport_size().height));
+                if t >= 1.0 {
+                    self.sized_for = Some(transition.to_shown == 0.0);
+                }
             }
         }
         if t >= 1.0 {
             self.transition = None;
             self.rest_shown = transition.to_shown;
         }
+    }
+
+    /// Gives the window the current view's width once it's no longer maximised or full
+    /// screen, if the view was switched while it was.
+    fn settle_width(&mut self, window: &mut Window) {
+        let normal = !window.is_maximized() && !window.is_fullscreen();
+        let now = normal.then(|| f32::from(window.viewport_size().width));
+        let last = std::mem::replace(&mut self.normal_width, now);
+        let Some(now) = now else { return };
+        if self.transition.is_some() || self.resize_pending || self.sized_for == Some(self.compact) {
+            return;
+        }
+        // Wait for the restored size to arrive and for a title bar drag to end (Windows
+        // would undo a resize during one). A minimised window isn't active.
+        if last != Some(now) || !window.is_window_active() || platform::primary_button_down() == Some(true) {
+            return;
+        }
+        let inset = titlebar::Frame::of(window).horizontal_inset();
+        let width = if self.compact {
+            if self.sized_for == Some(false) {
+                self.full_width = now.max(COMPACT_WIDTH + inset + 1.0);
+            }
+            COMPACT_WIDTH + inset
+        } else {
+            self.full_view_width(inset)
+        };
+        self.sized_for = Some(self.compact);
+        window.resize(size(px(width), window.viewport_size().height));
     }
 
     // ---- Preview ------------------------------------------------------------------------
@@ -524,6 +584,9 @@ impl AppView {
             self.preview_format_device = self.state.device.path.clone();
             self.preview_format_key.clear();
             self.retire_still();
+            if let Some(image) = self.preview_image.take() {
+                self.retired_images.push(image);
+            }
         }
         let same_request = self.preview.device_path() == self.state.device.path
             && self.preview.requested_format() == self.preview_format_key;
@@ -855,7 +918,14 @@ impl AppView {
             Menu::Preset(i, position) => (position, px(240.0), self.preset_menu_items(i, cx)),
         };
         let panel = menu_panel(min_width).id("menu").overflow_y_scroll().children(items).on_mouse_down_out(
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                // A press on the dropdown's own button is left to its click, which closes the list.
+                if let Some(Menu::Dropdown(kind)) = this.menu {
+                    let button = this.anchors.borrow().get(&Anchor::Menu(kind)).copied();
+                    if button.is_some_and(|b| b.contains(&event.position)) {
+                        return;
+                    }
+                }
                 this.menu = None;
                 cx.notify();
             }),
@@ -875,9 +945,10 @@ impl AppView {
         };
         match kind {
             MenuKind::Device => {
+                let current = self.current_device_path();
                 for (i, d) in self.state.available.iter().enumerate() {
                     let path = d.path.clone();
-                    let selected = d.path == self.state.device.path;
+                    let selected = d.path == current;
                     items.push(
                         menu_item(
                             ("device", i),
@@ -990,7 +1061,8 @@ impl AppView {
         } else {
             ("Connected", good())
         };
-        let picker = s.connected && s.available.len() > 1;
+        // Shown without a connection too: it's the way past a camera that won't open.
+        let picker = s.available.len() > 1;
         // The camera picker (200 px and a gap) needs that much more room to stay wide.
         let wide_from = HEADER_WIDE + if picker { 208.0 } else { 0.0 };
         let narrow = self.compact || content_width(window, frame) < wide_from;
@@ -1123,8 +1195,21 @@ impl AppView {
     }
 
     fn device_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let name = self.state.device.name.clone();
+        let name = if self.state.connected {
+            self.state.device.name.clone()
+        } else {
+            device_label(&self.state.available, &self.settings.device_path)
+        };
         self.dropdown(MenuKind::Device, name, Some(200.0), true, cx).into_any_element()
+    }
+
+    /// The connected camera's path or, without one, the path of the camera last chosen.
+    fn current_device_path(&self) -> &str {
+        if self.state.connected {
+            &self.state.device.path
+        } else {
+            &self.settings.device_path
+        }
     }
 
     fn render_preview_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1485,6 +1570,14 @@ impl AppView {
     }
 }
 
+/// The camera picker's text when nothing is connected: the chosen camera, if it's there.
+fn device_label(available: &[DeviceInfo], chosen: &str) -> String {
+    match available.iter().find(|d| d.path == chosen) {
+        Some(d) => d.name.clone(),
+        None => "Choose a camera".to_string(),
+    }
+}
+
 /// Pan/tilt ranges larger than an hour of arc are in arc-seconds.
 fn angle_scale(min: i32, max: i32) -> f64 {
     if (max as i64 - min as i64) > 3600 {
@@ -1519,5 +1612,19 @@ fn paint_brackets(window: &mut Window, rect: Bounds<Pixels>, colour: gpui::Hsla)
         bar(x1 - t, y1 - len, t, len),
     ] {
         window.paint_quad(fill(b, colour));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_names_the_chosen_camera() {
+        let camera = |path: &str, name: &str| DeviceInfo { path: path.into(), name: name.into(), ..Default::default() };
+        let list = [camera("a", "Desk"), camera("b", "Door")];
+        assert_eq!(device_label(&list, "b"), "Door");
+        assert_eq!(device_label(&list, "gone"), "Choose a camera");
+        assert_eq!(device_label(&list, ""), "Choose a camera");
     }
 }

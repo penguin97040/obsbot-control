@@ -274,7 +274,7 @@ impl AppView {
     /// saved one to go back to it; right-click either to update or clear it.
     fn presets(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.state;
-        let usable = s.connected && s.uvc(UvcCtl::Pan).supported && s.uvc(UvcCtl::Tilt).supported;
+        let usable = self.presets_usable();
         let mut buttons = div().flex().flex_1().gap(px(8.0));
         for (i, p) in self.settings.presets.iter().enumerate() {
             let saved = p.saved;
@@ -352,7 +352,16 @@ impl AppView {
         col
     }
 
+    fn presets_usable(&self) -> bool {
+        let s = &self.state;
+        s.connected && s.uvc(UvcCtl::Pan).supported && s.uvc(UvcCtl::Tilt).supported
+    }
+
     fn save_preset(&mut self, i: usize) {
+        // A disconnected camera's position reads as zeros.
+        if !self.presets_usable() {
+            return;
+        }
         let s = &self.state;
         let p = Preset {
             saved: true,
@@ -883,8 +892,9 @@ impl AppView {
                     .gap(px(8.0))
                     .child(button("dev-set", "SET", usable, Some(Box::new(cx.listener(|this, _, _, _| {
                         match protocol::parse_hex(&this.dev_hex) {
-                            Some(bytes) => this.worker.dev_set_raw(this.dev_selector, bytes),
-                            None => log_warn!("[dev] Couldn't read those hex bytes."),
+                            // No bytes would be padded to a block of zeros.
+                            Some(bytes) if !bytes.is_empty() => this.worker.dev_set_raw(this.dev_selector, bytes),
+                            _ => log_warn!("[dev] Couldn't read those hex bytes."),
                         }
                     })))))
                     .child(button("dev-get", "GET", usable, Some(Box::new(cx.listener(|this, _, _, _| {

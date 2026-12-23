@@ -377,9 +377,11 @@ pub fn menu_item(
         .child(label.into())
 }
 
-/// The box an open dropdown or context menu sits in.
+/// The box an open dropdown or context menu sits in. Occluded, so a click on it
+/// doesn't also reach the control underneath.
 pub fn menu_panel(min_width: Pixels) -> Div {
     div()
+        .occlude()
         .min_w(min_width)
         .max_h(px(360.0))
         .p(px(4.0))
