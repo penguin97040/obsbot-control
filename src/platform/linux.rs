@@ -6,14 +6,19 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use super::InstanceGuard;
+use crate::settings::Settings;
 
-/// Where the lock file lives: the per-user runtime folder when there is one
-/// (cleared at logout), otherwise a per-user name in /tmp.
+/// Where the lock file lives: the per-user runtime folder when there is one (cleared at
+/// logout), otherwise the settings folder. A per-user name in /tmp, which others could
+/// take first, is only the last resort.
 fn lock_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         if dir.is_absolute() && dir.is_dir() {
             return dir.join("obsbot-control.lock");
         }
+    }
+    if let Some(dir) = Settings::directory() {
+        return dir.join("obsbot-control.lock");
     }
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -56,7 +61,8 @@ pub fn single_instance() -> Option<InstanceGuard> {
         Ok(None) => None,
         Err(e) => {
             // Better to allow a second copy than to refuse to start at all.
-            crate::log_warn!("Could not create the single-instance lock {}: {e}", path.display());
+            // Without the path: in the settings folder it would include the user's name.
+            crate::log_warn!("Could not create the single-instance lock: {e}");
             Some(InstanceGuard::new(()))
         }
     }

@@ -2,7 +2,7 @@
 
 use raw_window_handle::RawWindowHandle;
 use windows::core::{s, w, BOOL};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::LibraryLoader::{
@@ -10,7 +10,10 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetSystemMetrics, IsIconic, SetForegroundWindow, ShowWindow, SM_SWAPBUTTON, SW_RESTORE,
+};
 
 use super::InstanceGuard;
 
@@ -46,11 +49,13 @@ pub fn single_instance() -> Option<InstanceGuard> {
     let (mutex, already) = match unsafe { CreateMutexW(None, true, w!("Local\\obsbot-control-single-instance")) } {
         // SAFETY: read straight after CreateMutexW, before any other API call.
         Ok(h) => (Some(Mutex(h)), unsafe { GetLastError() } == ERROR_ALREADY_EXISTS),
-        Err(_) => (None, false),
+        // Access denied means the mutex is there but belongs to a copy run as administrator.
+        Err(e) => (None, e.code() == ERROR_ACCESS_DENIED.to_hresult()),
     };
     if already {
-        // SAFETY: looking up a top-level window by its exact title.
-        if let Ok(existing) = unsafe { FindWindowW(None, w!("obsbot-control")) } {
+        // SAFETY: looking up a top-level window by its class (GPUI's) and exact title. The
+        // title alone would also match a File Explorer window showing the settings folder.
+        if let Ok(existing) = unsafe { FindWindowW(w!("Zed::Window"), w!("obsbot-control")) } {
             // SAFETY: plain calls on a window handle Windows just gave us.
             unsafe {
                 // Only when minimised: SW_RESTORE would un-maximise it.
@@ -63,6 +68,29 @@ pub fn single_instance() -> Option<InstanceGuard> {
         return None;
     }
     Some(InstanceGuard::new(mutex))
+}
+
+/// A device interface path with its USB instance ID, the part between the second and
+/// third '#', replaced by "...". Other text is returned unchanged.
+pub(super) fn hide_instance_id(path: &str) -> String {
+    let mut parts: Vec<&str> = path.split('#').collect();
+    // The part after the instance ID is the interface class, a {GUID}.
+    if parts.len() >= 4 && parts[3].starts_with('{') {
+        parts[2] = "...";
+    }
+    parts.join("#")
+}
+
+/// Whether the main mouse button is physically held down right now. Windows stops
+/// sending mouse events to the window when another button is clicked during a hold,
+/// so the release of a held arrow button can go unseen; this asks the system directly.
+pub fn primary_button_down() -> Option<bool> {
+    // SAFETY: both calls only read system state and take no pointers.
+    unsafe {
+        // Left-handed mouse setups swap which physical button is the main one.
+        let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        Some(GetAsyncKeyState(i32::from(key.0)) < 0)
+    }
 }
 
 /// Gives a new window a dark title bar (DWMWA_USE_IMMERSIVE_DARK_MODE).
@@ -102,5 +130,20 @@ pub fn os_version() -> String {
         format!("Windows {}.{} build {}", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber)
     } else {
         "Windows (unknown version)".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_id_is_hidden() {
+        let path = r"\\?\usb#vid_3564&pid_fef9&mi_00#7&1a2b3c4d&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        let hidden = r"\\?\usb#vid_3564&pid_fef9&mi_00#...#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        assert_eq!(hide_instance_id(path), hidden);
+        for other in ["", "demo", "a#b#c", "a#b#c#d", "/dev/video0"] {
+            assert_eq!(hide_instance_id(other), other);
+        }
     }
 }
