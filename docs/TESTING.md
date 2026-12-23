@@ -121,6 +121,29 @@ Some checks use the **Developer** tab. Turn it on with *Camera → Advanced → 
 - [ ] *Anti-flicker* 50 Hz is selected by default.
 - [ ] *Sleep camera* puts it to sleep (the lens usually points down); *Wake camera* wakes it.
 
+#### Fixes made after 1.2.0
+- [ ] Tap an arrow very briefly: the camera nudges every time. Release after a long hold: it stops at once.
+- [ ] Hold an arrow, click the right mouse button, drag out of the window and let go: the camera stops.
+      If you have a touch screen or pen, check that holding an arrow still works with it.
+- [ ] Unplug the camera and plug it straight back in (within 2 seconds): the app notices, reconnects and
+      the controls work again.
+- [ ] Leave the camera asleep for a minute: the header stays green and the log shows no
+      "camera stopped responding".
+- [ ] Move with an arrow, let go and click *+ Save* straight away. Move away and recall it: the camera
+      returns to where it stopped.
+- [ ] Right-click a saved preset so the menu lies over another preset, then choose *Update to the current
+      position*: the camera doesn't move.
+- [ ] Open a preset's right-click menu, unplug the camera, plug it back in: the menu has closed and the
+      preset is unchanged.
+- [ ] Click an open picker's button again: the list closes and stays closed.
+- [ ] In compact view, double-click the title bar to maximise, switch to *Full*, then restore: the window
+      widens to show the preview. Ordinary switches look the same as before.
+- [ ] With two cameras plugged in, the camera picker stays in the header while disconnected.
+- [ ] *Developer*: press *SET* with an empty box: the log warns and nothing is sent. Send a gimbal speed
+      command, then close the app: the camera stops.
+- [ ] *Log → Copy diagnostics*: the "Path:" line shows `...` in place of the long middle part.
+- [ ] Start the app as administrator, then again normally: the second copy doesn't open.
+
 ## Linux
 
 ### Before you start
@@ -177,6 +200,9 @@ Tick each box or note what happened. Note your distribution and desktop (Wayland
 - [ ] Starting a second copy of the app is refused.
 - [ ] *Log → Copy diagnostics* shows the distribution and kernel.
 - [ ] The AppImage starts on Fedora under both Wayland and X11.
+- [ ] Run through "Fixes made after 1.2.0" in the Windows list too (all but the last two apply).
+- [ ] Unplug the camera and press *Copy diagnostics* straight away: the "Path:" line doesn't show a
+      `/dev/v4l/by-id/` name.
 
 ## Reporting results
 
